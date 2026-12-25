@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>执医刷题 · 六年套卷</title>
+<meta name="theme-color" content="#0f766e">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="assets/icon-192.png">
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<header class="topbar" id="topbar">
+  <a class="brand" href="#/home" aria-label="返回题库">
+    <span class="brand-mark">医</span>
+    <span class="brand-text">执医刷题<small>2026 · 六年套卷</small></span>
+  </a>
+  <nav class="topnav" id="topnav">
+    <a href="#/home" data-nav="home">题库</a>
+    <a href="#/search" data-nav="search">搜索</a>
+    <a href="#/wrong" data-nav="wrong">错题</a>
+    <a href="#/fav" data-nav="fav">收藏</a>
+    <a href="#/stats" data-nav="stats">统计</a>
+    <a href="#/settings" data-nav="settings">设置</a>
+  </nav>
+  <button class="icon-btn" id="searchBtn" title="搜索（按 / 或 Ctrl+K）" aria-label="搜索">⌕</button>
+  <button class="icon-btn" id="settingsBtn" title="设置" aria-label="设置">⚙</button>
+  <button class="icon-btn" id="themeBtn" title="切换深色模式" aria-label="切换深色模式">◐</button>
+</header>
+
+<main id="view" class="view" tabindex="-1"></main>
+
+<nav class="tabbar" id="tabbar">
+  <a href="#/home" data-nav="home"><span>▤</span>题库</a>
+  <a href="#/search" data-nav="search"><span>⌕</span>搜索</a>
+  <a href="#/wrong" data-nav="wrong"><span>✕</span>错题</a>
+  <a href="#/fav" data-nav="fav"><span>★</span>收藏</a>
+  <a href="#/stats" data-nav="stats"><span>▥</span>统计</a>
+</nav>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="modal-root" id="modalRoot"></div>
+
+<script src="data/version.js"></script>
+<script src="data/index.js"></script>
+<script src="data/meta.js"></script>
+<script src="assets/sync-merge.js"></script>
+<script src="assets/sync.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
