@@ -842,7 +842,7 @@ mark { background: rgba(217, 119, 6, .22); color: inherit; border-radius: 3px; p
 <div class="modal-root" id="modalRoot"></div>
 
 <script>
-window.QB_VERSION = {"version": "f53229507eb4", "builtAt": "2026-12-25 14:47", "note": ""};
+window.QB_VERSION = {"version": "3af617199dc1", "builtAt": "2026-12-25 14:58", "note": "新增网页自动检查更新：打开/切回/联网时自动检测新版本，底部提示条一键更新；设置页可查看版本、手动检查及开关自动更新。"};
 
 </script>
 <script>
@@ -8152,7 +8152,7 @@ window.QB_SEARCH = [{"id":"2025-U1-001","p":"2025-U1","n":1,"s":"平静状态机
           <button class="btn ${autoUpdateOn() ? "" : "ghost"}" data-auto-update="1">自动检查更新</button>
           <button class="btn ${autoUpdateOn() ? "ghost" : ""}" data-auto-update="0">不自动检查</button>
         </div>
-        ${hosted ? "" : `<p class="hint" style="margin-top:14px">最新在线版：<a href="${esc(UPDATE_REMOTE_BASE)}" style="color:var(--teal);text-decoration:underline">${esc(UPDATE_REMOTE_BASE)}</a></p>`}
+        ${hosted ? "" : `<p class="hint" style="margin-top:14px">最新在线版：<a href="${esc(UPDATE_REMOTE_BASE)}" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">${esc(UPDATE_REMOTE_BASE)}</a></p>`}
       </div>`;
   }
   function renderUpdateBanner() {
@@ -8161,6 +8161,8 @@ window.QB_SEARCH = [{"id":"2025-U1-001","p":"2025-U1","n":1,"s":"平静状态机
       bar = document.createElement("div");
       bar.id = "updateBanner";
       bar.className = "update-banner";
+      bar.setAttribute("role", "status");
+      bar.setAttribute("aria-live", "polite");
       bar.hidden = true;
       document.body.appendChild(bar);
     }

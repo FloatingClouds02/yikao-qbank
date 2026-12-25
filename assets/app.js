@@ -6163,7 +6163,7 @@
           <button class="btn ${autoUpdateOn() ? "" : "ghost"}" data-auto-update="1">自动检查更新</button>
           <button class="btn ${autoUpdateOn() ? "ghost" : ""}" data-auto-update="0">不自动检查</button>
         </div>
-        ${hosted ? "" : `<p class="hint" style="margin-top:14px">最新在线版：<a href="${esc(UPDATE_REMOTE_BASE)}" style="color:var(--teal);text-decoration:underline">${esc(UPDATE_REMOTE_BASE)}</a></p>`}
+        ${hosted ? "" : `<p class="hint" style="margin-top:14px">最新在线版：<a href="${esc(UPDATE_REMOTE_BASE)}" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">${esc(UPDATE_REMOTE_BASE)}</a></p>`}
       </div>`;
   }
   function renderUpdateBanner() {
@@ -6172,6 +6172,8 @@
       bar = document.createElement("div");
       bar.id = "updateBanner";
       bar.className = "update-banner";
+      bar.setAttribute("role", "status");
+      bar.setAttribute("aria-live", "polite");
       bar.hidden = true;
       document.body.appendChild(bar);
     }
