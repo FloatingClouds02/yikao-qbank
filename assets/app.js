@@ -6232,7 +6232,7 @@
   }
 
   /* ---------------- version & update ---------------- */
-  let updateState = { checking: false, applying: false, remote: null, lastCheck: 0, error: "" };
+  let updateState = { checking: false, applying: false, remote: null, lastCheck: 0, error: "", readyVersion: "", reloading: false, nextRetryAt: 0 };
   function isHttpPage() { return location.protocol === "http:" || location.protocol === "https:"; }
   function autoUpdateOn() { return store.settings.autoUpdateCheck !== false; }
   function updateAvailable() {
@@ -6241,6 +6241,52 @@
   }
   function updateBannerDismissed() {
     try { return sessionStorage.getItem("qb.updateDismissed") === String((updateState.remote || {}).version || ""); } catch (e) { return false; }
+  }
+  function askSwCache(worker, timeout = 2500) {
+    return new Promise((resolve) => {
+      if (!worker) return resolve("");
+      try {
+        const channel = new MessageChannel();
+        const timer = setTimeout(() => resolve(""), timeout);
+        channel.port1.onmessage = (e) => {
+          clearTimeout(timer);
+          resolve((e.data && e.data.cache) || "");
+        };
+        worker.postMessage({ type: "GET_CACHE" }, [channel.port2]);
+      } catch (e) { resolve(""); }
+    });
+  }
+  function swCacheMatches(cache, version) {
+    return !!(cache && version && cache.indexOf("-" + version + "-") >= 0);
+  }
+  function updateSafeToReload() {
+    const h = location.hash || "#/home";
+    if (h.startsWith("#/practice")) return false;
+    if (h.startsWith("#/exam") && /[?&]run=/.test(h)) return false;
+    const root = $("#modalRoot");
+    if (root && root.children.length) return false;
+    return true;
+  }
+  function reloadForUpdate() {
+    if (updateState.reloading) return;
+    updateState.reloading = true;
+    location.reload();
+  }
+  function tryReloadForUpdate() {
+    if (!updateState.readyVersion || updateState.reloading) return false;
+    if (!updateSafeToReload()) return false;
+    reloadForUpdate();
+    return true;
+  }
+  function scheduleUpdateRetry() {
+    updateState.nextRetryAt = Date.now() + 60 * 1000;
+    if (updateState.retryTimer) return;
+    updateState.retryTimer = setTimeout(() => {
+      updateState.retryTimer = 0;
+      if (!autoUpdateOn() || updateState.reloading || updateState.applying) return;
+      if (updateState.readyVersion) { tryReloadForUpdate(); return; }
+      checkForUpdate();
+    }, 60 * 1000);
   }
   function loadRemoteVersionViaScript(base) {
     return new Promise((resolve, reject) => {
@@ -6285,8 +6331,10 @@
     const cur = APP_VERSION;
     const hosted = isHttpPage();
     let status;
-    if (updateState.checking) status = "正在检查更新…";
-    else if (updateAvailable()) status = `发现新版本 v${esc(updateState.remote.version)}${updateState.remote.builtAt ? "（" + esc(updateState.remote.builtAt) + "）" : ""}`;
+    if (updateState.readyVersion) status = `新版本 v${esc(updateState.readyVersion)} 已就绪，将自动切换`;
+    else if (updateState.applying) status = `正在后台下载新版本 v${esc((updateState.remote || {}).version || "")}…`;
+    else if (updateState.checking) status = "正在检查更新…";
+    else if (updateAvailable()) status = `发现新版本 v${esc(updateState.remote.version)}${updateState.remote.builtAt ? "（" + esc(updateState.remote.builtAt) + "）" : ""}${autoUpdateOn() ? "，将自动更新" : ""}`;
     else if (updateState.error) status = `检查失败：${esc(updateState.error)}`;
     else if (updateState.lastCheck) status = `已是最新版本（上次检查 ${updateTimeText(updateState.lastCheck)}）`;
     else status = "尚未检查，打开页面时会自动检查";
@@ -6299,10 +6347,10 @@
           <button class="btn ghost" id="checkUpdateBtn" type="button" ${updateState.checking ? "disabled" : ""}>${updateState.checking ? "检查中…" : "检查更新"}</button>
           ${updateAvailable() ? `<button class="btn" id="applyUpdateBtn" type="button" ${updateState.applying ? "disabled" : ""}>${updateState.applying ? "更新中…" : (hosted ? "立即更新" : "打开最新版")}</button>` : ""}
         </div>
-        <p class="hint" style="margin-top:14px">每次修改并发布网页后会自动生成新版本号。打开网页、切回网页或联网时会自动检查；发现新版本后页面上会出现提示条，点击即可下载并切换到最新版，答题进度不受影响。</p>
+        <p class="hint" style="margin-top:14px">每次修改并发布网页后会自动生成新版本号。开启自动更新时，打开网页、切回网页或联网会在后台检查并下载新版本，下载完成后在不打断答题时自动切换到最新版，不弹窗询问，答题进度不受影响；关闭后只在点击“检查更新”时才会更新。</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <button class="btn ${autoUpdateOn() ? "" : "ghost"}" data-auto-update="1">自动检查更新</button>
-          <button class="btn ${autoUpdateOn() ? "ghost" : ""}" data-auto-update="0">不自动检查</button>
+          <button class="btn ${autoUpdateOn() ? "" : "ghost"}" data-auto-update="1">自动更新</button>
+          <button class="btn ${autoUpdateOn() ? "ghost" : ""}" data-auto-update="0">仅手动检查</button>
         </div>
         ${hosted ? "" : `<p class="hint" style="margin-top:14px">最新在线版：<a href="${esc(UPDATE_REMOTE_BASE)}" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">${esc(UPDATE_REMOTE_BASE)}</a></p>`}
       </div>`;
@@ -6319,7 +6367,7 @@
       document.body.appendChild(bar);
     }
     const r = updateState.remote;
-    if (!updateAvailable() || updateBannerDismissed()) {
+    if (!updateAvailable() || updateBannerDismissed() || autoUpdateOn() || !r) {
       bar.hidden = true;
       bar.innerHTML = "";
       return;
@@ -6346,16 +6394,21 @@
     if (location.hash.startsWith("#/settings") && !(document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))) renderSettings();
   }
   async function checkForUpdate(opts = {}) {
-    if (updateState.checking || updateState.applying) return;
+    if (updateState.checking || updateState.applying || updateState.reloading) return;
     updateState.checking = true;
     updateState.error = "";
     if (opts.manual) refreshUpdateUi();
+    let autoApply = false;
     try {
       const remote = await fetchRemoteVersion();
       updateState.remote = remote;
       updateState.lastCheck = Date.now();
-      if (!updateAvailable() && opts.manual) toast("已是最新版本");
-      else if (updateAvailable() && opts.manual) toast("发现新版本，可点击更新");
+      if (updateAvailable()) {
+        if (autoUpdateOn()) {
+          autoApply = true;
+          if (opts.manual) toast("发现新版本，正在后台自动更新");
+        } else if (opts.manual) toast("发现新版本，可点击更新");
+      } else if (opts.manual) toast("已是最新版本");
     } catch (e) {
       updateState.error = (e && e.message) || "网络错误";
       updateState.lastCheck = Date.now();
@@ -6364,9 +6417,10 @@
       updateState.checking = false;
       refreshUpdateUi();
     }
+    if (autoApply) await performUpdate({ manual: opts.manual });
   }
-  async function applyUpdate() {
-    if (updateState.applying) return;
+  async function performUpdate(opts = {}) {
+    if (updateState.applying || updateState.reloading) return;
     let remote = updateState.remote;
     if (!remote || !updateAvailable()) {
       try {
@@ -6388,47 +6442,98 @@
       return;
     }
     updateState.applying = true;
+    updateState.nextRetryAt = 0;
     refreshUpdateUi();
+    let ready = false;
+    let swControlled = false;
     try {
       if ("serviceWorker" in navigator) {
-        const reg = await navigator.serviceWorker.getRegistration();
-        if (reg) {
-          const changed = new Promise((resolve) => {
-            let done = false;
-            const finish = (v) => { if (!done) { done = true; resolve(v); } };
-            navigator.serviceWorker.addEventListener("controllerchange", () => finish(true), { once: true });
-            setTimeout(() => finish(false), 6000);
-          });
-          try { await reg.update(); } catch (e) { /* ignore */ }
-          await changed;
-          location.reload();
-          return;
+        let reg = await navigator.serviceWorker.getRegistration();
+        if (!reg) {
+          try { reg = await navigator.serviceWorker.ready; } catch (e) {}
+        }
+        swControlled = !!(reg && navigator.serviceWorker.controller);
+        if (reg && swControlled) {
+          if (swCacheMatches(await askSwCache(navigator.serviceWorker.controller), remote.version)) {
+            ready = true;
+          } else {
+            // 等新 SW 安装并激活（缓存全部写完）后再刷新，避免旧缓存把旧版本又加载回来
+            const activated = new Promise((resolve) => {
+              let done = false;
+              const finish = (v) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
+                resolve(v);
+              };
+              const onControllerChange = () => {
+                const w = navigator.serviceWorker.controller;
+                if (!w) return;
+                askSwCache(w).then((c) => { if (swCacheMatches(c, remote.version)) finish(true); });
+              };
+              const timer = setTimeout(() => finish(false), 90000);
+              navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
+            });
+            try { await reg.update(); } catch (e) { /* ignore */ }
+            ready = await activated;
+          }
         }
       }
-      // 没有 Service Worker：清掉旧缓存后带时间戳重载
-      try {
-        if ("caches" in window) {
-          const keys = await caches.keys();
-          await Promise.all(keys.map((k) => caches.delete(k)));
-        }
-      } catch (e) {}
-      const url = new URL(location.href);
-      url.searchParams.set("_u", String(Date.now()));
-      location.replace(url.toString());
+      if (!ready && !swControlled) {
+        // 没有可控的 Service Worker：清掉旧缓存后带时间戳重载
+        try {
+          if ("caches" in window) {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((k) => caches.delete(k)));
+          }
+        } catch (e) {}
+        const url = new URL(location.href);
+        url.searchParams.set("_u", String(Date.now()));
+        location.replace(url.toString());
+        return;
+      }
+      if (!ready) {
+        // SW 还在下载新版本：不盲目刷新（否则会再次加载旧版），留到后台下载完成后的检查再切换
+        updateState.applying = false;
+        scheduleUpdateRetry();
+        refreshUpdateUi();
+        if (opts.manual) toast("更新包正在后台下载，完成后会自动切换");
+        return;
+      }
+      updateState.applying = false;
+      updateState.readyVersion = remote.version;
+      refreshUpdateUi();
+      tryReloadForUpdate();
+      if (!updateState.reloading && opts.manual) toast("新版本已就绪，将在离开答题后自动切换");
     } catch (e) {
       updateState.applying = false;
+      scheduleUpdateRetry();
       refreshUpdateUi();
-      toast("更新失败，请检查网络后重试");
+      if (opts.manual) toast("更新失败，请检查网络后重试");
     }
   }
+  const applyUpdate = () => performUpdate({ manual: false });
   function initUpdate() {
     renderUpdateBanner();
-    const runAuto = () => { if (autoUpdateOn() && !updateState.checking && !updateState.applying) checkForUpdate(); };
+    const runAuto = () => {
+      if (!autoUpdateOn() || updateState.reloading) return;
+      if (updateState.applying || updateState.checking) return;
+      if (updateState.readyVersion) { tryReloadForUpdate(); return; }
+      if (Date.now() < updateState.nextRetryAt) return;
+      checkForUpdate();
+    };
     setTimeout(runAuto, 1800);
     setInterval(runAuto, UPDATE_CHECK_INTERVAL);
     window.addEventListener("online", runAuto);
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        // 切到后台时静默完成切换（答题/考试状态均已持久化）
+        const root = $("#modalRoot");
+        if (updateState.readyVersion && !(root && root.children.length)) reloadForUpdate();
+        return;
+      }
+      if (tryReloadForUpdate()) return;
       if (autoUpdateOn() && Date.now() - updateState.lastCheck > 5 * 60 * 1000) runAuto();
     });
   }
@@ -7299,6 +7404,8 @@
   }
 
   window.addEventListener("hashchange", () => {
+    // 后台已下载好新版本时，离开答题页的瞬间直接切到新版
+    if (tryReloadForUpdate()) return;
     if (!location.hash.includes("inline=1")) session = null;
     route();
   });
