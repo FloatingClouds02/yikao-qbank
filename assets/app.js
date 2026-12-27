@@ -13,6 +13,12 @@
   const SYNC_CFG_KEY = "qb.sync.v1";
   const SYNC_BASE_KEY = "qb.syncBase.v1";
   const SYNC_DEVICE_KEY = "qb.device.v1";
+  const SYNC_THROTTLE_KEY = "qb.syncThrottle.v1";
+  // 同步频率控制：防止频繁请求 GitHub Gist 触发次级限流、临时禁用 Token。
+  // 本机进度仍在每次答题时立即写入 localStorage；这里只限制向云端发请求的节奏。
+  const SYNC_MIN_INTERVAL_MS = 60 * 1000; // 两次自动同步实际网络请求的最小间隔
+  const SYNC_DEBOUNCE_MS = 10 * 1000; // 本地修改后等待合并连续答题的最短时间
+  const SYNC_POLL_INTERVAL_MS = 2 * 60 * 1000; // 无本地修改时轮询拉取的最短间隔
   const APP_VERSION = Object.assign({ version: "dev", builtAt: "", note: "" }, window.QB_VERSION || {});
   // 在线版地址：单文件版 / 本地 file:// 打开时也向这个地址检查更新
   const UPDATE_REMOTE_BASE = "https://floatingclouds02.github.io/yikao-qbank/";
@@ -89,6 +95,9 @@
   let syncEngine = null;
   let syncTimer = null;
   let syncLastAttempt = 0;
+  let syncPendingSince = 0; // 首个未推送本地修改的时间
+  let syncDirtyAt = 0; // 最近一次未推送本地修改的时间
+  let syncCooldownUntil = 0; // 限流/失败退避暂停截止时间（与 qb.syncThrottle.v1 持久化，刷新页面不绕过）
   let syncApplying = false;
   let syncTab = "create";
   let restoredFromBackup = false;
@@ -707,10 +716,16 @@
     else if (h.startsWith("#/settings") && !$("#modalRoot").children.length && !(document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))) renderSettings();
   });
 
-  // 同一浏览器的其他标签页开启/关闭/更新了云同步配置
+  // 同一浏览器的其他标签页开启/关闭/更新了云同步配置（或同步节流时间戳）
   window.addEventListener("storage", (e) => {
+    if (e.key === SYNC_THROTTLE_KEY) {
+      loadSyncThrottle();
+      if (syncPendingSince) scheduleSync();
+      return;
+    }
     if (e.key !== SYNC_CFG_KEY) return;
     syncCfg = loadSyncConfig();
+    if (syncCfg && syncCfg.lastSyncAt) syncLastAttempt = Math.max(syncLastAttempt, syncCfg.lastSyncAt);
     updateSyncDot();
     if (location.hash.startsWith("#/settings") && !$("#modalRoot").children.length && !(document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))) renderSettings();
     else updateSyncPanelDom();
@@ -5715,6 +5730,32 @@
     } catch (e) { toast("无法保存同步设置：浏览器存储不可用"); }
   }
   function syncIsOn() { return !!(syncCfg && syncCfg.token && syncCfg.gistId && syncCfg.key); }
+  /* 同步节流状态跨刷新/跨标签页共享：上次实际请求时间与限流暂停截止时间。
+   * 只用时间戳（不含 Token），多标签页共用同一 Token 时避免叠加请求、限流期刷新也不立即重试。 */
+  function loadSyncThrottle() {
+    try {
+      const raw = localStorage.getItem(SYNC_THROTTLE_KEY);
+      if (!raw) return;
+      const t = JSON.parse(raw);
+      if (!t) return;
+      syncLastAttempt = Math.max(syncLastAttempt, Number(t.attemptAt) || 0);
+      syncCooldownUntil = Math.max(syncCooldownUntil, Number(t.cooldownUntil) || 0);
+    } catch (e) { /* ignore */ }
+  }
+  function storeSyncThrottle() {
+    try {
+      localStorage.setItem(SYNC_THROTTLE_KEY, JSON.stringify({ attemptAt: syncLastAttempt || 0, cooldownUntil: syncCooldownUntil || 0 }));
+    } catch (e) { /* ignore */ }
+  }
+  function syncEffectiveLastAttempt() {
+    loadSyncThrottle();
+    return syncLastAttempt || 0;
+  }
+  function syncFormatPause(ms) {
+    ms = Math.max(0, Number(ms) || 0);
+    if (ms >= 60000) return `${Math.ceil(ms / 60000)} 分钟`;
+    return `${Math.max(1, Math.ceil(ms / 1000))} 秒`;
+  }
   function loadSyncBase() {
     try {
       const raw = localStorage.getItem(SYNC_BASE_KEY);
@@ -5771,6 +5812,17 @@
   }
   function onSyncStatus(st) {
     syncStatus = st || { state: "idle" };
+    const at = Number(syncStatus.at) || Date.now();
+    if (syncStatus.state === "syncing") {
+      syncLastAttempt = at;
+      storeSyncThrottle();
+    } else if (syncStatus.state === "error" && syncStatus.retryAfterMs > 0) {
+      syncCooldownUntil = Math.max(syncCooldownUntil, at + syncStatus.retryAfterMs);
+      storeSyncThrottle();
+    } else if (syncStatus.state === "ok") {
+      syncCooldownUntil = 0;
+      storeSyncThrottle();
+    }
     if (syncStatus.state === "ok" && syncCfg) {
       syncCfg.lastSyncAt = Number(syncStatus.at) || Date.now();
       storeSyncConfig(syncCfg);
@@ -5810,18 +5862,85 @@
       if (pid && INDEX.some((p) => p.id === pid)) renderPaper(pid);
     }
   }
-  function syncNow(reason) {
+  const SYNC_NON_RETRYABLE = ["AUTH", "NOT_FOUND", "BAD_KEY", "BAD_REMOTE", "FORBIDDEN"];
+  function syncNow(reason, callOpts) {
     if (!syncIsOn() || !syncEngine) return Promise.resolve({ ok: true, skipped: true });
-    syncLastAttempt = Date.now();
-    return syncEngine.syncNow(reason || "manual");
+    // “立即同步”/加入同步可绕过最小间隔与普通失败退避，但不绕过 GitHub 限流暂停
+    const force = !!(callOpts && callOpts.force) || reason === "manual" || reason === "join";
+    const dirtyAtStart = syncDirtyAt;
+    loadSyncThrottle();
+    const now = Date.now();
+    if (!force && syncCooldownUntil > now) {
+      const retryAfterMs = syncCooldownUntil - now;
+      const res = {
+        ok: false, skipped: true, cooldown: true, retryAfterMs,
+        error: { code: (syncStatus && syncStatus.code) || "RATE_LIMITED", retryAfterMs, message: `同步已暂停，约 ${syncFormatPause(retryAfterMs)}后自动重试` },
+      };
+      if (syncPendingSince) scheduleSync();
+      return Promise.resolve(res);
+    }
+    const lastAt = syncEffectiveLastAttempt();
+    if (!force && lastAt && now - lastAt < SYNC_MIN_INTERVAL_MS) {
+      if (syncPendingSince) scheduleSync();
+      return Promise.resolve({ ok: true, skipped: true, throttled: true, retryAfterMs: SYNC_MIN_INTERVAL_MS - (now - lastAt) });
+    }
+    clearTimeout(syncTimer);
+    syncTimer = null;
+    return syncEngine.syncNow(reason || "manual", { force }).then((res) => {
+      if (res && res.throttled) {
+        if (syncPendingSince) scheduleSync();
+        return res;
+      }
+      if (res && res.cooldown) {
+        if (res.retryAfterMs > 0) {
+          syncCooldownUntil = Math.max(syncCooldownUntil, Date.now() + res.retryAfterMs);
+          storeSyncThrottle();
+        }
+        if (syncPendingSince) scheduleSync();
+        return res;
+      }
+      if (res && res.ok) {
+        syncCooldownUntil = 0;
+        storeSyncThrottle();
+        if (syncPendingSince && (!syncDirtyAt || syncDirtyAt <= dirtyAtStart)) {
+          syncPendingSince = 0;
+          syncDirtyAt = 0;
+        } else if (syncPendingSince) {
+          scheduleSync(); // 同步期间又有新修改，尾部再推一次（仍受最小间隔约束）
+        }
+        return res;
+      }
+      const code = res && res.error && res.error.code;
+      const retryAfterMs = (res && res.error && Number(res.error.retryAfterMs)) || 0;
+      if (retryAfterMs > 0) {
+        syncCooldownUntil = Math.max(syncCooldownUntil, Date.now() + retryAfterMs);
+        storeSyncThrottle();
+      }
+      // Token 无效/同步码不匹配等配置错误靠重试也解决不了，不自动循环重试；在设置页修正后手动同步即可
+      if (syncPendingSince && !SYNC_NON_RETRYABLE.includes(code || "")) scheduleSync();
+      return res;
+    });
   }
   function scheduleSync() {
     if (syncApplying || !syncIsOn() || !syncEngine) return;
+    const now = Date.now();
+    if (!syncPendingSince) syncPendingSince = now;
+    syncDirtyAt = now;
+    loadSyncThrottle();
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => { syncNow("change"); }, 1600);
+    // 到期点 = max(now+防抖, 上次请求+最小间隔, 退避截止)，但首个修改后最长等一个最小间隔必推一次（硬下限除外）
+    const hardFloor = Math.max(syncEffectiveLastAttempt() + SYNC_MIN_INTERVAL_MS, syncCooldownUntil);
+    let due = Math.max(now + SYNC_DEBOUNCE_MS, hardFloor);
+    due = Math.min(due, Math.max(syncPendingSince + SYNC_MIN_INTERVAL_MS, hardFloor));
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      syncNow("change");
+    }, Math.max(0, due - now));
   }
   function initSync() {
     syncCfg = loadSyncConfig();
+    loadSyncThrottle();
+    if (syncCfg && syncCfg.lastSyncAt) syncLastAttempt = Math.max(syncLastAttempt, syncCfg.lastSyncAt);
     if (SYNC_LIB && SYNC_MERGE) {
       syncEngine = SYNC_LIB.createEngine({
         getConfig: () => loadSyncConfig(),
@@ -5832,20 +5951,28 @@
         setBase: (merged) => storeSyncBase(merged),
         deviceId: () => getSyncDeviceId(),
         onStatus: (st) => onSyncStatus(st),
+        minIntervalMs: SYNC_MIN_INTERVAL_MS,
+        failureBackoffMs: SYNC_MIN_INTERVAL_MS,
+        rateLimitCooldownMs: 5 * SYNC_MIN_INTERVAL_MS,
+        maxCooldownMs: 30 * SYNC_MIN_INTERVAL_MS,
       });
     }
     updateSyncDot();
     if (syncIsOn() && syncEngine) setTimeout(() => syncNow("start"), 600);
     window.addEventListener("online", () => { if (syncIsOn()) syncNow("online"); });
     window.addEventListener("focus", () => {
-      if (syncIsOn() && Date.now() - syncLastAttempt > 20000) syncNow("focus");
+      if (syncIsOn() && Date.now() - syncEffectiveLastAttempt() > SYNC_MIN_INTERVAL_MS) syncNow("focus");
     });
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible" && syncIsOn() && Date.now() - syncLastAttempt > 15000) syncNow("visible");
+      if (document.visibilityState === "visible" && syncIsOn() && Date.now() - syncEffectiveLastAttempt() > SYNC_MIN_INTERVAL_MS) syncNow("visible");
     });
     setInterval(() => {
       if (!syncIsOn() || document.hidden) return;
-      if (Date.now() - syncLastAttempt > 55000) syncNow("interval");
+      if (syncPendingSince) {
+        if (!syncTimer) scheduleSync();
+        return;
+      }
+      if (Date.now() - syncEffectiveLastAttempt() > SYNC_POLL_INTERVAL_MS) syncNow("interval");
     }, 15000);
   }
   function syncPanelHtml() {
@@ -5896,7 +6023,7 @@
         <details class="sync-help"><summary>同步规则与隐私说明</summary>
           <ul>
             <li><b>端到端加密：</b>数据在本机用随机 256 位密钥加密（AES-GCM + gzip 压缩）后再写入你 GitHub 账号下的 secret gist，云端只看到密文；密钥只包含在同步码里。</li>
-            <li><b>自动同步：</b>答题、改错题等操作后约 1.5 秒自动推送；打开页面、切回页面或联网时自动拉取合并。右上角设置按钮上的小圆点表示状态（绿=已同步，黄闪=同步中，红=失败，灰=离线）。</li>
+            <li><b>自动同步（限频）：</b>本机进度每次答题即时保存；云同步在修改后约 10 秒起推送、两次自动同步至少间隔 60 秒（连续答题合并为一次），无修改时每 2 分钟拉取一次，切回页面也会遵守该间隔。若 GitHub 限制频率，同步会自动暂停退避（最长 30 分钟）后再重试，暂停期点“立即同步”也不会重复请求。右上角设置按钮上的小圆点表示状态（绿=已同步，黄闪=同步中，红=失败，灰=离线）。</li>
             <li><b>三路合并：</b>同一道题两边都作答会累加次数；错题、收藏、未完成练习等按“较新操作/删改优先”的确定性规则合并，两台设备最终一致，不会整包覆盖对方进度。</li>
             <li><b>删除与重置：</b>删除错题/收藏、重置单卷、清空全部记录也会同步到其他设备；清空前请确认。Token 与同步码不会出现在导出的进度 JSON 中。</li>
           </ul>
@@ -6027,8 +6154,17 @@
   }
   function syncManual() {
     if (!syncIsOn()) return;
-    syncNow("manual").then((res) => {
-      if (!res || res.skipped) return;
+    syncNow("manual", { force: true }).then((res) => {
+      if (!res) return;
+      if (res.cooldown) {
+        toast(`GitHub 正在限流，已暂停同步，约 ${syncFormatPause(res.retryAfterMs)}后自动重试，请勿重复点击`);
+        return;
+      }
+      if (res.throttled) {
+        toast(`同步过于频繁，约 ${syncFormatPause(res.retryAfterMs)}后再试`);
+        return;
+      }
+      if (res.skipped) return;
       if (res.ok) toast(res.pushed || res.pulled ? "同步完成" : "已是最新，无需同步");
       else toast((res.error && res.error.message) || "同步失败");
     });
@@ -6041,6 +6177,11 @@
         $("#doDisconnectSync", root).addEventListener("click", () => {
           close();
           clearTimeout(syncTimer);
+          syncTimer = null;
+          syncPendingSince = 0;
+          syncDirtyAt = 0;
+          syncCooldownUntil = 0;
+          storeSyncThrottle();
           syncCfg = null;
           storeSyncConfig(null);
           storeSyncBase(null);

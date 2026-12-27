@@ -162,6 +162,48 @@
     return f;
   }
 
+  function headerValue(res, name) {
+    try {
+      if (!res || !res.headers) return null;
+      if (typeof res.headers.get === "function") return res.headers.get(name);
+      var v = res.headers[name] !== undefined ? res.headers[name] : res.headers[name.toLowerCase()];
+      return v == null ? null : v;
+    } catch (e) { return null; }
+  }
+
+  /* 解析 GitHub 限流信号：Retry-After、X-RateLimit-Remaining/Reset 与次级限流(403/429) */
+  function rateLimitInfo(res, data) {
+    var nowMs = Date.now();
+    var retryAfterMs = 0;
+    var ra = headerValue(res, "retry-after");
+    if (ra) {
+      var secs = Number(ra);
+      if (isFinite(secs) && secs >= 0) retryAfterMs = Math.max(retryAfterMs, Math.round(secs * 1000));
+      else {
+        var t = Date.parse(String(ra));
+        if (!isNaN(t)) retryAfterMs = Math.max(retryAfterMs, t - nowMs);
+      }
+    }
+    var remaining = headerValue(res, "x-ratelimit-remaining");
+    var reset = headerValue(res, "x-ratelimit-reset");
+    if (remaining !== null && Number(remaining) === 0 && reset) {
+      var resetMs = Number(reset) * 1000;
+      if (isFinite(resetMs)) retryAfterMs = Math.max(retryAfterMs, resetMs - nowMs);
+    }
+    var msg = data && data.message ? String(data.message) : "";
+    var status = res && res.status;
+    var rateLimited = status === 429 ||
+      (status === 403 && (retryAfterMs > 0 || (remaining !== null && Number(remaining) === 0) ||
+        /secondary rate|abuse detection|too many|rate limit/i.test(msg)));
+    return { rateLimited: !!rateLimited, retryAfterMs: Math.max(0, retryAfterMs) };
+  }
+
+  function formatPause(ms) {
+    ms = Math.max(0, Number(ms) || 0);
+    if (ms >= 60000) return Math.ceil(ms / 60000) + " 分钟";
+    return Math.max(1, Math.ceil(ms / 1000)) + " 秒";
+  }
+
   async function ghRequest(token, method, urlOrPath, body, fetchImpl) {
     var f = pickFetch(fetchImpl);
     var url = /^https?:\/\//.test(urlOrPath) ? urlOrPath : API + urlOrPath;
@@ -185,7 +227,13 @@
     var data = null;
     try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
     if (!res.ok) {
+      var rl = rateLimitInfo(res, data);
       if (res.status === 401) throw syncError("AUTH", "GitHub Token 无效或已过期", { status: 401 });
+      if (rl.rateLimited) {
+        throw syncError("RATE_LIMITED",
+          "GitHub 限制请求频率，Token 可能被临时限流" + (rl.retryAfterMs > 0 ? "（约 " + formatPause(rl.retryAfterMs) + "后可重试）" : ""),
+          { status: res.status, rateLimited: true, retryAfterMs: rl.retryAfterMs });
+      }
       if (res.status === 403) throw syncError("FORBIDDEN", "Token 权限不足（需要 gist 权限）或请求过于频繁", { status: 403 });
       if (res.status === 404) throw syncError("NOT_FOUND", "找不到云端同步数据：同步码可能不正确，或 Gist 已被删除", { status: 404 });
       throw syncError("HTTP_" + res.status,
@@ -270,14 +318,34 @@
    *   applyState(merged)        把合并结果写回本地（只在本机与合并结果不同时调用）
    *   setBase(merged)           记录新的共同状态（供下一次三路合并）
    *   deviceId() -> string
-   *   onStatus(status)          可选：{ state: "syncing"|"ok"|"error", at, pushed, pulled, code, message }
+   *   onStatus(status)          可选：{ state: "syncing"|"ok"|"error", at, pushed, pulled, code, message, retryAfterMs }
    *   fetch                     可选：自定义 fetch（测试用）
+   *   minIntervalMs             可选：两次实际网络同步的最小间隔（0=不限制；网页端设为 60 秒）
+   *   failureBackoffMs          可选：普通失败后的首次退避（指数增长，0=不退避）
+   *   rateLimitCooldownMs       可选：GitHub 限流且无 Retry-After 时的首次暂停（默认 5 分钟）
+   *   maxCooldownMs             可选：退避上限（默认 30 分钟）
+   *   now                       可选：时钟函数（测试用）
+   * syncNow(reason, { force })：force 绕过最小间隔与普通失败退避，但不绕过限流暂停。
    */
   function createEngine(opts) {
     opts = opts || {};
     var running = null;
     var pendingRun = false;
     var fetchImpl = opts.fetch;
+    var minIntervalMs = Math.max(0, Number(opts.minIntervalMs) || 0);
+    var failureBackoffMs = Math.max(0, Number(opts.failureBackoffMs) || 0);
+    var rateLimitCooldownMs = Math.max(0, Number(opts.rateLimitCooldownMs) || 0) || 5 * 60 * 1000;
+    var maxCooldownMs = Math.max(0, Number(opts.maxCooldownMs) || 0) || 30 * 60 * 1000;
+    if (maxCooldownMs < rateLimitCooldownMs) maxCooldownMs = rateLimitCooldownMs;
+    var nowFn = typeof opts.now === "function" ? opts.now : function () { return Date.now(); };
+    var lastAttemptAt = 0;
+    var rateLimitUntil = 0;
+    var failureUntil = 0;
+    var consecutiveRateLimit = 0;
+    var consecutiveFailures = 0;
+    var lastRateMessage = "";
+    var lastFailureCode = "";
+    var lastFailureMessage = "";
 
     function validCfg(c) { return !!(c && c.token && c.gistId && c.key); }
 
@@ -321,15 +389,43 @@
       throw syncError("CONFLICT", "云端数据更新过于频繁，请稍后重试");
     }
 
-    /* 永不 reject：返回 { ok:true, pushed, pulled } 或 { ok:false, error:{ code, message } } */
-    function syncNow(reason) {
+    /* 永不 reject：返回 { ok:true, pushed, pulled } 或 { ok:false, error:{ code, message, retryAfterMs } }；
+     * 限流/退避暂停期或最小间隔内直接返回 skipped，不再发出网络请求。 */
+    function syncNow(reason, callOpts) {
+      var force = !!(callOpts && callOpts.force);
       if (running) {
         pendingRun = true;
         return running;
       }
+      var gateNow = nowFn();
+      if (rateLimitUntil > gateNow) {
+        var rlMs = rateLimitUntil - gateNow;
+        return Promise.resolve({
+          ok: false, skipped: true, cooldown: true, retryAfterMs: rlMs,
+          error: {
+            code: "RATE_LIMITED", rateLimited: true, retryAfterMs: rlMs,
+            message: (lastRateMessage || "GitHub 限制请求频率，Token 可能被临时限流") + "（已暂停同步，约 " + formatPause(rlMs) + "后自动重试）"
+          }
+        });
+      }
+      if (failureUntil > gateNow && !force) {
+        var fMs = failureUntil - gateNow;
+        return Promise.resolve({
+          ok: false, skipped: true, cooldown: true, retryAfterMs: fMs,
+          error: {
+            code: lastFailureCode || "UNKNOWN", retryAfterMs: fMs,
+            message: (lastFailureMessage || "同步失败") + "（已暂停同步，约 " + formatPause(fMs) + "后自动重试）"
+          }
+        });
+      }
+      if (minIntervalMs > 0 && lastAttemptAt && gateNow - lastAttemptAt < minIntervalMs && !force) {
+        return Promise.resolve({ ok: true, skipped: true, throttled: true, retryAfterMs: minIntervalMs - (gateNow - lastAttemptAt) });
+      }
+      if (force) failureUntil = 0;
       running = (async function () {
         var cfg = opts.getConfig();
         if (!validCfg(cfg)) return { ok: true, skipped: true };
+        lastAttemptAt = nowFn();
         emit("syncing", { reason: reason || "manual" });
         try {
           var last;
@@ -337,13 +433,44 @@
             pendingRun = false;
             last = await doSync(reason);
           } while (pendingRun);
+          consecutiveRateLimit = 0;
+          consecutiveFailures = 0;
+          rateLimitUntil = 0;
+          failureUntil = 0;
           emit("ok", { pushed: !!last.pushed, pulled: !!last.pulled, reason: reason || "manual" });
           return last;
         } catch (err) {
           var code = (err && err.code) || "UNKNOWN";
           var message = (err && err.message) || "同步失败";
-          emit("error", { code: code, message: message, reason: reason || "manual" });
-          return { ok: false, error: { code: code, message: message, status: err && err.status } };
+          var retryAfterMs = 0;
+          if (err && err.rateLimited) {
+            consecutiveRateLimit++;
+            consecutiveFailures++;
+            var hintMs = Math.max(0, Number(err.retryAfterMs) || 0);
+            retryAfterMs = hintMs > 0
+              ? Math.min(hintMs, maxCooldownMs)
+              : Math.min(maxCooldownMs, rateLimitCooldownMs * Math.pow(2, consecutiveRateLimit - 1));
+            rateLimitUntil = nowFn() + retryAfterMs;
+            lastRateMessage = message;
+          } else if (failureBackoffMs > 0) {
+            consecutiveFailures++;
+            retryAfterMs = Math.min(maxCooldownMs, failureBackoffMs * Math.pow(2, consecutiveFailures - 1));
+            failureUntil = nowFn() + retryAfterMs;
+            lastFailureCode = code;
+            lastFailureMessage = message;
+          }
+          var shown = retryAfterMs > 0 ? message + "（已暂停同步，约 " + formatPause(retryAfterMs) + "后自动重试）" : message;
+          var errExtra = { code: code, message: shown, reason: reason || "manual" };
+          if (retryAfterMs > 0) errExtra.retryAfterMs = retryAfterMs;
+          if (err && err.rateLimited) errExtra.rateLimited = true;
+          emit("error", errExtra);
+          return {
+            ok: false,
+            error: {
+              code: code, message: shown, status: err && err.status,
+              retryAfterMs: retryAfterMs, rateLimited: !!(err && err.rateLimited)
+            }
+          };
         } finally {
           running = null;
         }
