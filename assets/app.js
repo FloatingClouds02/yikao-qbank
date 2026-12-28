@@ -11,7 +11,8 @@
   const LS_KEY = "qb.v1";
   const LS_BAK_KEY = "qb.v1.bak";
   const SYNC_CFG_KEY = "qb.sync.v1";
-  const SYNC_BASE_KEY = "qb.syncBase.v1";
+  const SYNC_BASE_KEY = "qb.syncBase.v1"; // 旧版单独存放的同步基线；现迁移进 qb.v1 内原子保存
+  const SYNC_BASE_FIELD = "__syncBase"; // qb.v1 内与 store 一起保存的同步基线（不进入 store 对象/导出/同步切片）
   const SYNC_DEVICE_KEY = "qb.device.v1";
   const SYNC_THROTTLE_KEY = "qb.syncThrottle.v1";
   // 同步频率控制：防止频繁请求 GitHub Gist 触发次级限流、临时禁用 Token。
@@ -103,11 +104,35 @@
   let restoredFromBackup = false;
 
   let store = fresh();
+  // 同步基线必须与 store 存在同一个 localStorage 键里一起原子写入：
+  // 否则手机端重载/存储写入异常时可能出现 base 已更新而 qb.v1 还是旧进度，
+  // 三路合并就会把旧进度里缺少的记录误判为“本机删除”，把电脑上的进展覆盖掉。
+  let syncBaseState = null;
+  let syncBaseNeedsFlush = false;
+  const takeEmbeddedBase = (obj) => {
+    if (obj && typeof obj === "object" && !Array.isArray(obj) && Object.prototype.hasOwnProperty.call(obj, SYNC_BASE_FIELD)) {
+      const b = obj[SYNC_BASE_FIELD];
+      syncBaseState = b && typeof b === "object" && !Array.isArray(b) ? b : null;
+      delete obj[SYNC_BASE_FIELD];
+      return true;
+    }
+    return false;
+  };
+  const storeJsonWithBase = () => {
+    const raw = JSON.stringify(store);
+    if (!syncBaseState) return raw;
+    return `{"${SYNC_BASE_FIELD}":${JSON.stringify(syncBaseState)},${raw.slice(1)}`;
+  };
+  let storeLoaded = false;
+  let baseEmbedded = false;
   try {
     const raw = localStorage.getItem(LS_KEY);
     if (raw) {
       try {
-        store = hydrateStore(JSON.parse(raw));
+        const parsed = JSON.parse(raw);
+        baseEmbedded = takeEmbeddedBase(parsed);
+        store = hydrateStore(parsed);
+        storeLoaded = true;
         // 每次成功加载后留一份最近可用的备份
         try { localStorage.setItem(LS_BAK_KEY, raw); } catch (e0) { /* ignore quota */ }
       } catch (parseErr) {
@@ -115,18 +140,35 @@
         try {
           const bak = localStorage.getItem(LS_BAK_KEY);
           if (bak) {
-            store = hydrateStore(JSON.parse(bak));
+            const parsed = JSON.parse(bak);
+            baseEmbedded = takeEmbeddedBase(parsed);
+            store = hydrateStore(parsed);
+            storeLoaded = true;
             restoredFromBackup = true;
           }
         } catch (e1) { /* ignore */ }
       }
+    }
+    // 旧版把基线单独放在 qb.syncBase.v1：只在确实读到了旧存档时迁移，避免空存档配上旧基线反而删记录
+    if (storeLoaded && !baseEmbedded) {
+      try {
+        const legacyBase = localStorage.getItem(SYNC_BASE_KEY);
+        if (legacyBase) {
+          const b = JSON.parse(legacyBase);
+          syncBaseState = b && typeof b === "object" && !Array.isArray(b) ? b : null;
+          syncBaseNeedsFlush = !!syncBaseState;
+        }
+      } catch (e2) { syncBaseState = null; }
     }
   } catch (e) {
     console.warn("storage unavailable", e);
   }
   const save = () => {
     try {
-      localStorage.setItem(LS_KEY, JSON.stringify(store));
+      localStorage.setItem(LS_KEY, storeJsonWithBase());
+      // 新格式已把基线嵌入 qb.v1，旧键不再保留，避免旧标签页/旧缓存写入造成两份基线不一致
+      try { localStorage.removeItem(SYNC_BASE_KEY); } catch (e0) { /* ignore */ }
+      syncBaseNeedsFlush = false;
       if (save._failed) {
         save._failed = false;
         toast("存储已恢复，进度可以正常保存了");
@@ -145,6 +187,7 @@
       return false;
     }
   };
+  if (syncBaseNeedsFlush) save();
 
   // give older exam-history records a stable id
   let migratedExam = false;
@@ -5757,16 +5800,19 @@
     return `${Math.max(1, Math.ceil(ms / 1000))} 秒`;
   }
   function loadSyncBase() {
-    try {
-      const raw = localStorage.getItem(SYNC_BASE_KEY);
-      return raw ? JSON.parse(raw) : null;
-    } catch (e) { return null; }
+    return syncBaseState;
   }
   function storeSyncBase(slice) {
+    // 深拷贝一份基线：store 后续答题会原地修改 history/wrong 等对象，不能与基线共享引用
+    syncBaseState = slice && typeof slice === "object" && !Array.isArray(slice) ? JSON.parse(JSON.stringify(slice)) : null;
     try {
-      if (slice) localStorage.setItem(SYNC_BASE_KEY, JSON.stringify(slice));
-      else localStorage.removeItem(SYNC_BASE_KEY);
-    } catch (e) { /* 配额不足最多导致下次再做一次合并，不阻塞本机保存 */ }
+      // 与当前 store 一起原子写回 qb.v1：要么进度和基线同时更新，要么都保持上一次版本
+      localStorage.setItem(LS_KEY, storeJsonWithBase());
+      try { localStorage.removeItem(SYNC_BASE_KEY); } catch (e0) { /* ignore */ }
+      syncBaseNeedsFlush = false;
+    } catch (e) {
+      // 写入失败不推进磁盘基线；内存中的 store 与基线仍一致，下次成功 save() 会一起落盘
+    }
   }
   function getSyncDeviceId() {
     try {
