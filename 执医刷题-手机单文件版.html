@@ -842,7 +842,7 @@ mark { background: rgba(217, 119, 6, .22); color: inherit; border-radius: 3px; p
 <div class="modal-root" id="modalRoot"></div>
 
 <script>
-window.QB_VERSION = {"version": "57b89f5586e4", "builtAt": "2026-12-28 18:01", "note": "修复云同步进度覆盖问题：同步基线改为与进度一起原子保存，避免手机旧进度覆盖电脑上的答题记录。"};
+window.QB_VERSION = {"version": "82e32e29d5cf", "builtAt": "2026-12-28 20:49", "note": "修复云同步进度覆盖问题：同步基线改为与进度一起原子保存，避免手机旧进度覆盖电脑上的答题记录。"};
 
 </script>
 <script>
@@ -9599,6 +9599,14 @@ window.QB_SEARCH = [{"id":"2025-U1-001","p":"2025-U1","n":1,"s":"平静状态机
     const k = e.key.toUpperCase();
     if (/^[A-E]$/.test(k)) {
       const q = findQuestion(session.ids[session.idx]);
+      // 未作答时 A–E 用于选选项；已作答看解析或进入考后回顾时不能改选，
+      // 此时 A / D 用来左右切题
+      const canPick = q && !session.reveal && session.answers[q.id] === undefined
+        && !(session.revealed && session.revealed[q.id]);
+      if ((k === "A" || k === "D") && !canPick) {
+        go(k === "A" ? -1 : 1);
+        return;
+      }
       // 选项被随机打乱时，按键对应的是屏幕上第几个位置
       const pos = OPTION_KEYS.indexOf(k);
       const key = q ? optionAtPosition(q, session, pos) : null;

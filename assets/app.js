@@ -7483,6 +7483,14 @@
     const k = e.key.toUpperCase();
     if (/^[A-E]$/.test(k)) {
       const q = findQuestion(session.ids[session.idx]);
+      // 未作答时 A–E 用于选选项；已作答看解析或进入考后回顾时不能改选，
+      // 此时 A / D 用来左右切题
+      const canPick = q && !session.reveal && session.answers[q.id] === undefined
+        && !(session.revealed && session.revealed[q.id]);
+      if ((k === "A" || k === "D") && !canPick) {
+        go(k === "A" ? -1 : 1);
+        return;
+      }
       // 选项被随机打乱时，按键对应的是屏幕上第几个位置
       const pos = OPTION_KEYS.indexOf(k);
       const key = q ? optionAtPosition(q, session, pos) : null;
